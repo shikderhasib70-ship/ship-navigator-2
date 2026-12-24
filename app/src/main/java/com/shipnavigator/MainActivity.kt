@@ -14,6 +14,7 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
+import android.view.Surface
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -24,6 +25,7 @@ import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import java.util.Locale
+import kotlin.math.abs
 
 class MainActivity : Activity(), LocationListener, SensorEventListener {
 
@@ -33,14 +35,20 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     private lateinit var sensorManager: SensorManager
 
     private var shipMarker: Marker? = null
-    private var compassText = "Unavailable"
     private var lastLocation: Location? = null
-    private var followShip = true
+
+    private var compassText = "Unavailable"
     private var compassEnabled = true
+    private var followShip = true
     private var gpsStarted = false
+
+    private var compassSensor: Sensor? = null
+    private var filteredHeading: Float? = null
 
     companion object {
         private const val GPS_PERMISSION = 100
+        private const val MAX_ACCURACY_METERS = 50f
+        private const val MAX_JUMP_SPEED = 12f
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -67,8 +75,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         }
 
         info = TextView(this).apply {
-            text = "GPS: Searching for location..."
-            textSize = 14f
+            text = "GPS: INITIALIZING..."
+            textSize = 13f
             setTextColor(Color.WHITE)
             setPadding(12, 12, 12, 12)
         }
@@ -84,7 +92,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             orientation = LinearLayout.HORIZONTAL
         }
 
-        val myLocation = Button(this).apply {
+        val locationButton = Button(this).apply {
             text = "MY LOCATION"
             setOnClickListener {
                 startGPS()
@@ -93,9 +101,15 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         val followButton = Button(this).apply {
             text = "FOLLOW: ON"
+
             setOnClickListener {
                 followShip = !followShip
-                text = if (followShip) "FOLLOW: ON" else "FOLLOW: OFF"
+
+                text = if (followShip) {
+                    "FOLLOW: ON"
+                } else {
+                    "FOLLOW: OFF"
+                }
 
                 if (followShip) {
                     lastLocation?.let {
@@ -109,14 +123,28 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         val compassButton = Button(this).apply {
             text = "COMPASS: ON"
+
             setOnClickListener {
                 compassEnabled = !compassEnabled
-                text = if (compassEnabled) "COMPASS: ON" else "COMPASS: OFF"
+
+                text = if (compassEnabled) {
+                    "COMPASS: ON"
+                } else {
+                    "COMPASS: OFF"
+                }
+
+                if (compassEnabled) {
+                    startCompass()
+                } else {
+                    sensorManager.unregisterListener(this@MainActivity)
+                    compassText = "OFF"
+                }
+
                 updateDashboard(lastLocation, false)
             }
         }
 
-        buttons.addView(myLocation)
+        buttons.addView(locationButton)
         buttons.addView(followButton)
         buttons.addView(compassButton)
 
@@ -146,15 +174,9 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun hasCoarsePermission(): Boolean {
-        return ActivityCompat.checkSelfPermission(
-            this,
-            Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-    }
-
     private fun requestGPSPermission() {
-        if (!hasFinePermission() && !hasCoarsePermission()) {
+
+        if (!hasFinePermission()) {
             ActivityCompat.requestPermissions(
                 this,
                 arrayOf(
@@ -170,12 +192,12 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     private fun startGPS() {
 
-        if (!hasFinePermission() && !hasCoarsePermission()) {
+        if (!hasFinePermission()) {
+            info.text =
+                "PRECISE LOCATION REQUIRED\nAllow precise location in app settings."
             requestGPSPermission()
             return
         }
-
-        info.text = "GPS: Searching for your location..."
 
         try {
             locationManager.removeUpdates(this)
@@ -184,91 +206,59 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         gpsStarted = false
 
-        getLastKnownPosition()
+        info.text = "GPS: SEARCHING FOR SATELLITES..."
 
-        val providers = listOf(
-            LocationManager.GPS_PROVIDER,
-            LocationManager.NETWORK_PROVIDER
-        )
-
-        for (provider in providers) {
-            try {
-                if (!locationManager.isProviderEnabled(provider)) {
-                    continue
-                }
-
-                if (
-                    provider == LocationManager.GPS_PROVIDER &&
-                    !hasFinePermission()
-                ) {
-                    continue
-                }
-
-                locationManager.requestLocationUpdates(
-                    provider,
-                    1000L,
-                    0f,
-                    this
+        try {
+            if (!locationManager.isProviderEnabled(
+                    LocationManager.GPS_PROVIDER
                 )
-
-                gpsStarted = true
-
-            } catch (_: SecurityException) {
-            } catch (_: Exception) {
+            ) {
+                info.text =
+                    "GPS IS DISABLED\nTurn on phone Location/GPS."
+                return
             }
-        }
 
-        if (!gpsStarted) {
-            info.text =
-                "LOCATION UNAVAILABLE\nTurn on phone Location/GPS and check permissions."
-        } else if (lastLocation == null) {
-            info.text =
-                "GPS: Searching for a fresh location...\nPlease wait outdoors."
-        }
-    }
+            val oldLocation = try {
+                locationManager.getLastKnownLocation(
+                    LocationManager.GPS_PROVIDER
+                )
+            } catch (_: Exception) {
+                null
+            }
 
-    private fun getLastKnownPosition() {
+            if (oldLocation != null) {
+                val age =
+                    System.currentTimeMillis() - oldLocation.time
 
-        if (!hasFinePermission() && !hasCoarsePermission()) {
-            return
-        }
-
-        val providers = listOf(
-            LocationManager.GPS_PROVIDER,
-            LocationManager.NETWORK_PROVIDER
-        )
-
-        var newestLocation: Location? = null
-
-        for (provider in providers) {
-            try {
                 if (
-                    provider == LocationManager.GPS_PROVIDER &&
-                    !hasFinePermission()
+                    age in 0..120000 &&
+                    oldLocation.hasAccuracy() &&
+                    oldLocation.accuracy <= MAX_ACCURACY_METERS
                 ) {
-                    continue
+                    lastLocation = oldLocation
+                    updateShipPosition(oldLocation)
+                    updateDashboard(oldLocation, true)
                 }
-
-                val location =
-                    locationManager.getLastKnownLocation(provider)
-
-                if (location != null) {
-                    if (
-                        newestLocation == null ||
-                        location.time > newestLocation.time
-                    ) {
-                        newestLocation = location
-                    }
-                }
-
-            } catch (_: Exception) {
             }
-        }
 
-        if (newestLocation != null) {
-            lastLocation = newestLocation
-            updateShipPosition(newestLocation)
-            updateDashboard(newestLocation, true)
+            locationManager.requestLocationUpdates(
+                LocationManager.GPS_PROVIDER,
+                2000L,
+                0f,
+                this
+            )
+
+            gpsStarted = true
+
+            if (lastLocation == null) {
+                info.text =
+                    "GPS: WAITING FOR FIX...\nKeep phone near open sky."
+            }
+
+        } catch (e: SecurityException) {
+            info.text = "GPS PERMISSION ERROR"
+        } catch (e: Exception) {
+            info.text = "GPS ERROR: ${e.message}"
         }
     }
 
@@ -281,6 +271,49 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             location.longitude !in -180.0..180.0
         ) {
             return
+        }
+
+        if (!location.hasAccuracy()) {
+            return
+        }
+
+        // Reject poor accuracy readings.
+        if (location.accuracy > MAX_ACCURACY_METERS) {
+            info.text =
+                "GPS: WEAK SIGNAL\nAccuracy: ${location.accuracy} m\nWaiting for better GPS..."
+            return
+        }
+
+        val previous = lastLocation
+
+        if (previous != null) {
+
+            // Reject older GPS updates.
+            if (location.time <= previous.time) {
+                return
+            }
+
+            val elapsedSeconds =
+                (location.time - previous.time) / 1000f
+
+            if (elapsedSeconds <= 0f) {
+                return
+            }
+
+            val distance = previous.distanceTo(location)
+
+            // Allow normal vessel movement and GPS uncertainty.
+            val allowedDistance =
+                (elapsedSeconds * MAX_JUMP_SPEED) +
+                previous.accuracy +
+                location.accuracy +
+                30f
+
+            if (distance > allowedDistance) {
+                info.text =
+                    "GPS: POSITION JUMP DETECTED\nWaiting for stable GPS..."
+                return
+            }
         }
 
         lastLocation = location
@@ -315,8 +348,14 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             shipMarker?.position = point
         }
 
-        shipMarker?.rotation =
-            if (location.hasBearing()) location.bearing else 0f
+        // GPS course is not the phone compass.
+        if (
+            location.hasBearing() &&
+            location.hasSpeed() &&
+            location.speed >= 1.5f
+        ) {
+            shipMarker?.rotation = location.bearing
+        }
 
         if (followShip) {
             map.controller.animateTo(point)
@@ -331,21 +370,37 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     ) {
 
         if (location == null) {
-            info.text = "GPS: Waiting for location..."
+            info.text = "GPS: WAITING FOR LOCATION..."
             return
         }
 
         val speedKts =
-            if (location.hasSpeed()) location.speed * 1.94384 else 0.0
+            if (location.hasSpeed()) {
+                location.speed * 1.94384
+            } else {
+                0.0
+            }
 
         val speedKmh =
-            if (location.hasSpeed()) location.speed * 3.6 else 0.0
+            if (location.hasSpeed()) {
+                location.speed * 3.6
+            } else {
+                0.0
+            }
 
         val accuracy =
-            if (location.hasAccuracy()) location.accuracy else 0f
+            if (location.hasAccuracy()) {
+                location.accuracy
+            } else {
+                0f
+            }
 
         val cog =
-            if (location.hasBearing()) {
+            if (
+                location.hasBearing() &&
+                location.hasSpeed() &&
+                location.speed >= 1.5f
+            ) {
                 String.format(
                     Locale.US,
                     "%.0f°",
@@ -355,22 +410,22 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                 "Unavailable"
             }
 
-        val status = if (isLastKnown) {
-            "LAST KNOWN POSITION"
-        } else {
-            "GPS: ACTIVE"
+        val status = when {
+            isLastKnown -> "LAST KNOWN POSITION"
+            accuracy <= 20f -> "GPS: GOOD"
+            else -> "GPS: ACTIVE / MODERATE"
         }
 
         info.text = """
             $status
-            Latitude: ${location.latitude}
-            Longitude: ${location.longitude}
+            Latitude: ${String.format(Locale.US, "%.6f", location.latitude)}
+            Longitude: ${String.format(Locale.US, "%.6f", location.longitude)}
             Accuracy: ${String.format(Locale.US, "%.1f", accuracy)} m
             Speed: ${String.format(Locale.US, "%.2f", speedKts)} KTS
             Speed: ${String.format(Locale.US, "%.2f", speedKmh)} KM/H
             GPS COG: $cog
-            Compass: ${if (compassEnabled) compassText else "OFF"}
-            Updated: ${location.time}
+            Phone Compass: ${if (compassEnabled) compassText else "OFF"}
+            GPS Time: ${location.time}
         """.trimIndent()
     }
 
@@ -378,59 +433,133 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         sensorManager.unregisterListener(this)
 
-        val sensor = sensorManager.getDefaultSensor(
+        if (!compassEnabled) return
+
+        compassSensor = sensorManager.getDefaultSensor(
             Sensor.TYPE_ROTATION_VECTOR
         )
 
-        if (sensor != null) {
-            sensorManager.registerListener(
-                this,
-                sensor,
-                SensorManager.SENSOR_DELAY_UI
-            )
-        } else {
-            compassText = "Not supported"
+        if (compassSensor == null) {
+            compassText = "Sensor unavailable"
+            updateDashboard(lastLocation, false)
+            return
         }
+
+        sensorManager.registerListener(
+            this,
+            compassSensor,
+            SensorManager.SENSOR_DELAY_UI
+        )
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
 
         if (!compassEnabled || event == null) return
 
-        if (event.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
-
-            val rotation = FloatArray(9)
-            val orientation = FloatArray(3)
-
-            SensorManager.getRotationMatrixFromVector(
-                rotation,
-                event.values
-            )
-
-            SensorManager.getOrientation(
-                rotation,
-                orientation
-            )
-
-            val degrees =
-                (Math.toDegrees(
-                    orientation[0].toDouble()
-                ).toFloat() + 360) % 360
-
-            compassText = String.format(
-                Locale.US,
-                "%.0f°",
-                degrees
-            )
-
-            updateDashboard(lastLocation, false)
+        if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR) {
+            return
         }
+
+        val rotation = FloatArray(9)
+        val adjustedRotation = FloatArray(9)
+        val orientation = FloatArray(3)
+
+        SensorManager.getRotationMatrixFromVector(
+            rotation,
+            event.values
+        )
+
+        val displayRotation = windowManager.defaultDisplay.rotation
+
+        val axes = when (displayRotation) {
+            Surface.ROTATION_90 ->
+                Pair(
+                    SensorManager.AXIS_Y,
+                    SensorManager.AXIS_MINUS_X
+                )
+
+            Surface.ROTATION_180 ->
+                Pair(
+                    SensorManager.AXIS_MINUS_X,
+                    SensorManager.AXIS_MINUS_Z
+                )
+
+            Surface.ROTATION_270 ->
+                Pair(
+                    SensorManager.AXIS_MINUS_Y,
+                    SensorManager.AXIS_X
+                )
+
+            else ->
+                Pair(
+                    SensorManager.AXIS_X,
+                    SensorManager.AXIS_Z
+                )
+        }
+
+        SensorManager.remapCoordinateSystem(
+            rotation,
+            axes.first,
+            axes.second,
+            adjustedRotation
+        )
+
+        SensorManager.getOrientation(
+            adjustedRotation,
+            orientation
+        )
+
+        val heading =
+            (Math.toDegrees(
+                orientation[0].toDouble()
+            ).toFloat() + 360f) % 360f
+
+        // Smooth compass values across 0/360 degrees.
+        val oldHeading = filteredHeading
+
+        filteredHeading = if (oldHeading == null) {
+            heading
+        } else {
+            val difference =
+                ((heading - oldHeading + 540f) % 360f) - 180f
+
+            (oldHeading + difference * 0.18f + 360f) % 360f
+        }
+
+        val finalHeading = filteredHeading ?: heading
+
+        val direction = when {
+            finalHeading < 22.5f || finalHeading >= 337.5f -> "N"
+            finalHeading < 67.5f -> "NE"
+            finalHeading < 112.5f -> "E"
+            finalHeading < 157.5f -> "SE"
+            finalHeading < 202.5f -> "S"
+            finalHeading < 247.5f -> "SW"
+            finalHeading < 292.5f -> "W"
+            else -> "NW"
+        }
+
+        compassText = String.format(
+            Locale.US,
+            "%.0f° %s",
+            finalHeading,
+            direction
+        )
+
+        updateDashboard(lastLocation, false)
     }
 
     override fun onAccuracyChanged(
         sensor: Sensor?,
         accuracy: Int
     ) {
+        if (
+            sensor?.type == Sensor.TYPE_ROTATION_VECTOR &&
+            accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE
+        ) {
+            compassText = "Calibrate phone"
+            updateDashboard(lastLocation, false)
+        }
     }
 
     override fun onStatusChanged(
@@ -441,17 +570,15 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     }
 
     override fun onProviderEnabled(provider: String) {
-        startGPS()
+        if (provider == LocationManager.GPS_PROVIDER) {
+            startGPS()
+        }
     }
 
     override fun onProviderDisabled(provider: String) {
-        if (
-            provider == LocationManager.GPS_PROVIDER &&
-            !locationManager.isProviderEnabled(
-                LocationManager.NETWORK_PROVIDER
-            )
-        ) {
-            info.text = "LOCATION DISABLED\nTurn on phone Location."
+        if (provider == LocationManager.GPS_PROVIDER) {
+            gpsStarted = false
+            info.text = "GPS DISABLED\nTurn on phone Location."
         }
     }
 
@@ -467,10 +594,11 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         )
 
         if (requestCode == GPS_PERMISSION) {
-            if (hasFinePermission() || hasCoarsePermission()) {
+            if (hasFinePermission()) {
                 startGPS()
             } else {
-                info.text = "Location permission denied."
+                info.text =
+                    "PRECISE LOCATION REQUIRED\nAllow precise location."
             }
         }
     }
@@ -481,7 +609,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         map.onResume()
         startCompass()
 
-        if (hasFinePermission() || hasCoarsePermission()) {
+        if (hasFinePermission()) {
             startGPS()
         }
     }
@@ -490,7 +618,12 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         super.onPause()
 
         map.onPause()
-        locationManager.removeUpdates(this)
+
+        try {
+            locationManager.removeUpdates(this)
+        } catch (_: Exception) {
+        }
+
         sensorManager.unregisterListener(this)
         gpsStarted = false
     }
