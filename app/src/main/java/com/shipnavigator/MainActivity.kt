@@ -1,4 +1,3 @@
-
 package com.shipnavigator
 
 import android.Manifest
@@ -11,6 +10,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.DashPathEffect
 import android.graphics.drawable.BitmapDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -43,7 +43,6 @@ import org.osmdroid.util.GeoPoint
 import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
-import org.osmdroid.views.overlay.Overlay
 import org.osmdroid.views.overlay.Polyline
 import java.net.HttpURLConnection
 import java.net.URL
@@ -51,6 +50,7 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.PriorityQueue
 import java.util.concurrent.Executors
 import kotlin.math.atan2
 import kotlin.math.min
@@ -76,28 +76,33 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     private var lastLocation: Location? = null
 
     private val trackPoints = mutableListOf<GeoPoint>()
-    private val nearbyOverlays = mutableListOf<Overlay>()
-    private val routeOverlays = mutableListOf<Overlay>()
+
+    private val corridorOverlays = mutableListOf<org.osmdroid.views.overlay.Overlay>()
+    private val directionOverlays = mutableListOf<org.osmdroid.views.overlay.Overlay>()
 
     private var followShip = false
     private var compassEnabled = true
+    private var autoMapRotation = true
     private var recenterOnNextFix = false
     private var satelliteEnabled = false
 
     private var compassText = "Unavailable"
     private var filteredHeading: Float? = null
-
-    @Volatile private var nearbyRequestRunning = false
-    @Volatile private var routeRequestRunning = false
-
-    private var lastNearbyFetchTime = 0L
-    private var lastNearbyFetchLocation: Location? = null
     private var lastTouchAngle: Float? = null
+
+    @Volatile
+    private var waterwayGraph: WaterwayGraph? = null
+
+    @Volatile
+    private var graphLoading = false
+
+    private val graphCallbacks = mutableListOf<(WaterwayGraph?) -> Unit>()
 
     private val executor = Executors.newFixedThreadPool(2)
     private val handler = Handler(Looper.getMainLooper())
 
     private val dhaka = Destination("Dhaka", 23.8103, 90.4125)
+    private val kolkata = Destination("Kolkata", 22.5726, 88.3639)
 
     private val destinations = listOf(
         Destination("Kolkata", 22.5726, 88.3639),
@@ -120,12 +125,49 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         val lon: Double
     )
 
+    private data class NodePoint(
+        val id: Long,
+        val lat: Double,
+        val lon: Double
+    )
+
+    private data class Edge(
+        val to: Long,
+        val distance: Double
+    )
+
+    private data class QueueItem(
+        val id: Long,
+        val distance: Double
+    )
+
+    private data class WaterwayGraph(
+        val nodes: Map<Long, NodePoint>,
+        val edges: Map<Long, List<Edge>>
+    )
+
+    private data class RouteResult(
+        val points: List<GeoPoint>,
+        val startSnapMeters: Float,
+        val endSnapMeters: Float
+    )
+
     companion object {
         private const val GPS_PERMISSION = 100
         private const val MAX_ACCURACY = 75f
         private const val MAX_JUMP_SPEED = 12f
-        private const val NEARBY_INTERVAL = 90000L
-        private const val NEARBY_DISTANCE = 1500f
+
+        // GPS থেকে নদীর নিকটতম mapped node পর্যন্ত সর্বোচ্চ দূরত্ব।
+        private const val GPS_SNAP_LIMIT_METERS = 2500f
+
+        // Destination শহরের কেন্দ্র থেকে নদীর mapped node পর্যন্ত সীমা।
+        private const val DESTINATION_SNAP_LIMIT_METERS = 20000f
+
+        // Overpass ডেটা ঢাকা-কলকাতা করিডরের জন্য।
+        private const val SOUTH = 21.45
+        private const val NORTH = 24.10
+        private const val WEST = 87.75
+        private const val EAST = 91.20
     }
 
     private val satelliteSource =
@@ -151,13 +193,16 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     private val staleGpsRunnable = object : Runnable {
         override fun run() {
             val location = lastLocation
+
             if (location != null) {
                 val age = System.currentTimeMillis() - location.time
+
                 if (age > 15000L) {
                     info.text =
                         "GPS: LOST / NO RECENT FIX\nLast update: ${age / 1000}s ago"
                 }
             }
+
             handler.postDelayed(this, 5000L)
         }
     }
@@ -169,17 +214,31 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             applicationContext,
             PreferenceManager.getDefaultSharedPreferences(applicationContext)
         )
+
         Configuration.getInstance().userAgentValue =
             "ShipNavigator/1.0 ($packageName)"
 
         locationManager =
             getSystemService(Context.LOCATION_SERVICE) as LocationManager
+
         sensorManager =
             getSystemService(Context.SENSOR_SERVICE) as SensorManager
 
         createInterface()
+
         requestGPSPermission()
+
         handler.postDelayed(staleGpsRunnable, 5000L)
+
+        // অ্যাপ চালু হলে ঢাকা-কলকাতা নদীপথের ডেটা লোড হবে।
+        ensureGraphLoaded { graph ->
+            if (graph == null) {
+                waterwayInfo.text =
+                    "WATERWAY DATA UNAVAILABLE — CHECK INTERNET"
+            } else {
+                buildMainCorridor(graph)
+            }
+        }
     }
 
     private fun createInterface() {
@@ -205,7 +264,6 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             setBackgroundColor(Color.rgb(20, 39, 54))
         }
 
-        // Destination and direction selection.
         val destinationRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -214,31 +272,37 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         }
 
         destinationSpinner = Spinner(this)
+
         val destinationAdapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_item,
             destinations.map { it.name }
         )
+
         destinationAdapter.setDropDownViewResource(
             android.R.layout.simple_spinner_dropdown_item
         )
+
         destinationSpinner.adapter = destinationAdapter
 
         directionSpinner = Spinner(this)
+
         val directionAdapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_item,
             listOf(
-                "Dhaka → Destination",
-                "Destination → Dhaka"
+                "DIRECTION OFF",
+                "DIRECTION ON"
             )
         )
+
         directionAdapter.setDropDownViewResource(
             android.R.layout.simple_spinner_dropdown_item
         )
+
         directionSpinner.adapter = directionAdapter
 
-        val routeButton = makeButton("SHOW ROUTE")
+        val routeButton = makeButton("APPLY")
         routeButton.setOnClickListener {
             showSelectedRoute()
         }
@@ -247,10 +311,12 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             destinationSpinner,
             LinearLayout.LayoutParams(0, 46, 1.1f)
         )
+
         destinationRow.addView(
             directionSpinner,
-            LinearLayout.LayoutParams(0, 46, 1.2f)
+            LinearLayout.LayoutParams(0, 46, 1.0f)
         )
+
         destinationRow.addView(
             routeButton,
             LinearLayout.LayoutParams(
@@ -268,7 +334,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             controller.setCenter(GeoPoint(dhaka.lat, dhaka.lon))
         }
 
-        // Two-finger manual map rotation.
+        // দুই আঙুল দিয়ে হাতে ম্যাপ ঘোরানো।
+        // হাতে ঘোরালে Auto Rotate বন্ধ হবে।
         map.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -280,6 +347,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                     if (event.pointerCount >= 2) {
                         lastTouchAngle = getTouchAngle(event)
                         disableFollowForManualMovement()
+                        autoMapRotation = false
+                        compassButton.text = "AUTO ROTATE: OFF"
                     }
                 }
 
@@ -290,6 +359,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
                         if (previous != null) {
                             var difference = angle - previous
+
                             if (difference > 180f) difference -= 360f
                             if (difference < -180f) difference += 360f
 
@@ -308,11 +378,12 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                     lastTouchAngle = null
                 }
             }
+
             false
         }
 
         waterwayInfo = TextView(this).apply {
-            text = "WATERWAYS: WAITING"
+            text = "WATERWAYS: LOADING..."
             textSize = 10f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
@@ -334,11 +405,14 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         }
 
         val locationButton = makeButton("MY LOCATION")
-        locationButton.setOnClickListener { myLocation() }
+        locationButton.setOnClickListener {
+            myLocation()
+        }
 
         followButton = makeButton("FOLLOW: OFF")
         followButton.setOnClickListener {
             followShip = !followShip
+
             followButton.text =
                 if (followShip) "FOLLOW: ON" else "FOLLOW: OFF"
 
@@ -351,18 +425,20 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             }
         }
 
-        compassButton = makeButton("COMPASS: ON")
+        compassButton = makeButton("AUTO ROTATE: ON")
         compassButton.setOnClickListener {
             compassEnabled = !compassEnabled
+            autoMapRotation = compassEnabled
 
             if (compassEnabled) {
-                compassButton.text = "COMPASS: ON"
+                compassButton.text = "AUTO ROTATE: ON"
                 startCompass()
             } else {
-                compassButton.text = "COMPASS: OFF"
+                compassButton.text = "AUTO ROTATE: OFF"
                 sensorManager.unregisterListener(this)
                 compassText = "OFF"
             }
+
             updateDashboard(lastLocation, false)
         }
 
@@ -377,11 +453,16 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         }
 
         mapTypeButton = makeButton("MAP: NORMAL")
-        mapTypeButton.setOnClickListener { toggleMapType() }
+        mapTypeButton.setOnClickListener {
+            toggleMapType()
+        }
 
         val northButton = makeButton("RESET NORTH")
         northButton.setOnClickListener {
+            autoMapRotation = false
             map.mapOrientation = 0f
+            compassButton.text = "AUTO ROTATE: OFF"
+
             Toast.makeText(
                 this,
                 "Map direction reset to North",
@@ -401,7 +482,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         }
 
         val disclaimer = TextView(this).apply {
-            text = "VISUAL AID ONLY — NOT CERTIFIED MARINE NAVIGATION"
+            text =
+                "VISUAL AID ONLY — NOT CERTIFIED MARINE NAVIGATION"
             textSize = 9f
             gravity = Gravity.CENTER
             setTextColor(Color.YELLOW)
@@ -411,6 +493,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         root.addView(title)
         root.addView(info)
         root.addView(destinationRow)
+
         root.addView(
             map,
             LinearLayout.LayoutParams(
@@ -419,6 +502,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                 1f
             )
         )
+
         root.addView(waterwayInfo)
         root.addView(aisInfo)
         root.addView(buttons1)
@@ -451,6 +535,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     private fun getTouchAngle(event: MotionEvent): Float {
         val dx = event.getX(1) - event.getX(0)
         val dy = event.getY(1) - event.getY(0)
+
         return Math.toDegrees(
             atan2(dy.toDouble(), dx.toDouble())
         ).toFloat()
@@ -465,6 +550,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     private fun toggleMapType() {
         satelliteEnabled = !satelliteEnabled
+
         if (satelliteEnabled) {
             map.setTileSource(satelliteSource)
             mapTypeButton.text = "MAP: SATELLITE"
@@ -472,8 +558,13 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             map.setTileSource(TileSourceFactory.MAPNIK)
             mapTypeButton.text = "MAP: NORMAL"
         }
+
         map.invalidate()
     }
+
+    // ---------------------------------------------------------
+    // GPS
+    // ---------------------------------------------------------
 
     private fun hasFinePermission(): Boolean {
         return ActivityCompat.checkSelfPermission(
@@ -499,8 +590,10 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                 ),
                 GPS_PERMISSION
             )
+
             return
         }
+
         startGPS()
     }
 
@@ -513,18 +606,22 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         try {
             val gpsEnabled =
                 locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+
             val networkEnabled =
                 locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
 
             if (!gpsEnabled && !networkEnabled) {
                 info.text = "LOCATION IS DISABLED"
+
                 startActivity(
                     Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
                 )
+
                 return
             }
 
             val providers = mutableListOf<String>()
+
             if (gpsEnabled) providers.add(LocationManager.GPS_PROVIDER)
             if (networkEnabled) providers.add(LocationManager.NETWORK_PROVIDER)
 
@@ -544,6 +641,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                 val old = locationManager.getLastKnownLocation(
                     LocationManager.GPS_PROVIDER
                 )
+
                 if (old != null && lastLocation == null) {
                     updateShipPosition(old, false)
                     updateDashboard(old, true)
@@ -551,7 +649,10 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             } catch (_: Exception) {
             }
 
-            if (lastLocation == null) info.text = "GPS: SEARCHING..."
+            if (lastLocation == null) {
+                info.text = "GPS: SEARCHING..."
+            }
+
         } catch (_: SecurityException) {
             info.text = "GPS PERMISSION ERROR"
         } catch (e: Exception) {
@@ -582,6 +683,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         try {
             info.text = "MY LOCATION: GETTING GPS..."
+
             if (Build.VERSION.SDK_INT >= 30) {
                 locationManager.getCurrentLocation(
                     provider,
@@ -592,6 +694,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                         info.text = "GPS FIX NOT RECEIVED"
                         return@getCurrentLocation
                     }
+
                     acceptLocation(location)
                 }
             } else {
@@ -601,6 +704,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                     Looper.getMainLooper()
                 )
             }
+
         } catch (_: SecurityException) {
             info.text = "LOCATION PERMISSION ERROR"
         } catch (e: Exception) {
@@ -617,22 +721,29 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         ) return
 
         if (location.accuracy <= 0f) return
+
         if (location.accuracy > MAX_ACCURACY) {
-            info.text = "GPS: WEAK SIGNAL\nAccuracy: ${location.accuracy} m"
+            info.text =
+                "GPS: WEAK SIGNAL\nAccuracy: ${location.accuracy} m"
             return
         }
 
         val previous = lastLocation
+
         if (previous != null) {
             if (location.time <= previous.time) return
-            val elapsed = (location.time - previous.time) / 1000f
+
+            val elapsed =
+                (location.time - previous.time) / 1000f
+
             if (elapsed <= 0f) return
 
             val distance = previous.distanceTo(location)
+
             val allowed =
                 elapsed * MAX_JUMP_SPEED +
-                previous.accuracy +
-                location.accuracy + 30f
+                    previous.accuracy +
+                    location.accuracy + 30f
 
             if (distance > allowed) {
                 info.text = "GPS: POSITION JUMP DETECTED"
@@ -645,15 +756,17 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     private fun acceptLocation(location: Location) {
         lastLocation = Location(location)
+
         updateShipPosition(location, true)
         updateDashboard(location, false)
-        fetchWaterways(location)
 
         if (recenterOnNextFix) {
             recenterOnNextFix = false
+
             map.controller.animateTo(
                 GeoPoint(location.latitude, location.longitude)
             )
+
             map.controller.setZoom(16.0)
             map.invalidate()
         }
@@ -661,17 +774,20 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     private fun createShipIcon(): BitmapDrawable {
         val size = 48
+
         val bitmap = Bitmap.createBitmap(
             size,
             size,
             Bitmap.Config.ARGB_8888
         )
+
         val canvas = Canvas(bitmap)
 
         val red = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.RED
             style = Paint.Style.FILL
         }
+
         val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.STROKE
@@ -688,6 +804,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         canvas.drawPath(path, red)
         canvas.drawPath(path, border)
+
         return BitmapDrawable(resources, bitmap)
     }
 
@@ -695,7 +812,10 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         location: Location,
         addTrackPoint: Boolean
     ) {
-        val point = GeoPoint(location.latitude, location.longitude)
+        val point = GeoPoint(
+            location.latitude,
+            location.longitude
+        )
 
         if (addTrackPoint) {
             val previousPoint = trackPoints.lastOrNull()
@@ -703,6 +823,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
             if (previousPoint != null) {
                 val distance = FloatArray(1)
+
                 Location.distanceBetween(
                     previousPoint.latitude,
                     previousPoint.longitude,
@@ -710,21 +831,27 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                     point.longitude,
                     distance
                 )
+
                 addPoint = distance[0] >= 5f
             }
 
             if (addPoint) {
                 trackPoints.add(point)
-                if (trackPoints.size > 3000) trackPoints.removeAt(0)
+
+                if (trackPoints.size > 3000) {
+                    trackPoints.removeAt(0)
+                }
 
                 if (shipTrack == null) {
                     shipTrack = Polyline().apply {
                         title = "Actual GPS Track"
                         outlinePaint.color = Color.rgb(255, 190, 0)
-                        outlinePaint.strokeWidth = 14f
+                        outlinePaint.strokeWidth = 10f
                     }
+
                     map.overlays.add(shipTrack)
                 }
+
                 shipTrack?.setPoints(trackPoints)
             }
         }
@@ -733,12 +860,15 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             shipMarker = Marker(map).apply {
                 title = "Ship Position"
                 icon = createShipIcon()
+
                 setAnchor(
                     Marker.ANCHOR_CENTER,
                     Marker.ANCHOR_CENTER
                 )
+
                 position = point
             }
+
             map.overlays.add(shipMarker)
         } else {
             shipMarker?.position = point
@@ -746,8 +876,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         val gpsCogAvailable =
             Build.VERSION.SDK_INT >= 26 &&
-            location.hasBearing() &&
-            location.speed >= 1.5f
+                location.hasBearing() &&
+                location.speed >= 1.5f
 
         if (gpsCogAvailable) {
             shipMarker?.rotation = location.bearing
@@ -760,357 +890,542 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         if (followShip && addTrackPoint) {
             map.controller.animateTo(point)
         }
+
         map.invalidate()
     }
 
-    // Destination direction selection.
+    // ---------------------------------------------------------
+    // WATERWAY GRAPH AND ROUTING
+    // ---------------------------------------------------------
+
+    private fun ensureGraphLoaded(
+        callback: (WaterwayGraph?) -> Unit
+    ) {
+        val existing = waterwayGraph
+
+        if (existing != null) {
+            callback(existing)
+            return
+        }
+
+        graphCallbacks.add(callback)
+
+        if (graphLoading) return
+
+        graphLoading = true
+
+        waterwayInfo.text =
+            "LOADING OSM RIVER / CANAL NETWORK..."
+
+        executor.execute {
+            var result: WaterwayGraph? = null
+            var error: String? = null
+
+            try {
+                val query = """
+                    [out:json][timeout:90];
+                    (
+                      way["waterway"~"^(river|canal)$"]
+                      ($SOUTH,$WEST,$NORTH,$EAST);
+                    );
+                    out body;
+                    >;
+                    out skel qt;
+                """.trimIndent()
+
+                val json = requestOverpass(query)
+                result = parseWaterwayGraph(json)
+
+                if (result.nodes.isEmpty() || result.edges.isEmpty()) {
+                    throw Exception("No connected waterway graph found")
+                }
+
+            } catch (e: Exception) {
+                error = e.message ?: "Waterway data unavailable"
+            }
+
+            runOnUiThread {
+                graphLoading = false
+
+                if (isFinishing || isDestroyed) return@runOnUiThread
+
+                waterwayGraph = result
+
+                if (error != null) {
+                    waterwayInfo.text =
+                        "WATERWAY DATA UNAVAILABLE"
+                }
+
+                val callbacks = graphCallbacks.toList()
+                graphCallbacks.clear()
+
+                callbacks.forEach {
+                    it(result)
+                }
+            }
+        }
+    }
+
+    private fun parseWaterwayGraph(
+        json: JSONObject
+    ): WaterwayGraph {
+        val elements = json.optJSONArray("elements")
+            ?: return WaterwayGraph(emptyMap(), emptyMap())
+
+        val nodes = mutableMapOf<Long, NodePoint>()
+        val ways = mutableListOf<JSONObject>()
+
+        // প্রথমে সব node coordinate সংগ্রহ।
+        for (i in 0 until elements.length()) {
+            val element = elements.optJSONObject(i) ?: continue
+
+            when (element.optString("type")) {
+                "node" -> {
+                    val id = element.optLong("id", -1L)
+                    val lat = element.optDouble("lat", Double.NaN)
+                    val lon = element.optDouble("lon", Double.NaN)
+
+                    if (
+                        id >= 0 &&
+                        lat.isFinite() &&
+                        lon.isFinite() &&
+                        lat in -90.0..90.0 &&
+                        lon in -180.0..180.0
+                    ) {
+                        nodes[id] = NodePoint(id, lat, lon)
+                    }
+                }
+
+                "way" -> {
+                    val tags = element.optJSONObject("tags")
+                        ?: JSONObject()
+
+                    val waterway = tags.optString("waterway")
+
+                    if (waterway == "river" || waterway == "canal") {
+                        ways.add(element)
+                    }
+                }
+            }
+        }
+
+        val adjacency = mutableMapOf<Long, MutableList<Edge>>()
+
+        // শুধু সংযুক্ত নদী/খালের way-গুলো graph-এ যোগ হবে।
+        for (way in ways) {
+            val nodeIds = way.optJSONArray("nodes") ?: continue
+
+            if (nodeIds.length() < 2) continue
+
+            for (i in 0 until nodeIds.length() - 1) {
+                val firstId = nodeIds.optLong(i, -1L)
+                val secondId = nodeIds.optLong(i + 1, -1L)
+
+                if (firstId < 0 || secondId < 0) continue
+
+                val first = nodes[firstId] ?: continue
+                val second = nodes[secondId] ?: continue
+
+                val distance = distanceMeters(
+                    first.lat,
+                    first.lon,
+                    second.lat,
+                    second.lon
+                ).toDouble()
+
+                if (distance <= 0.0 || distance > 100000.0) continue
+
+                adjacency.getOrPut(firstId) {
+                    mutableListOf()
+                }.add(
+                    Edge(secondId, distance)
+                )
+
+                adjacency.getOrPut(secondId) {
+                    mutableListOf()
+                }.add(
+                    Edge(firstId, distance)
+                )
+            }
+        }
+
+        return WaterwayGraph(
+            nodes = nodes,
+            edges = adjacency
+        )
+    }
+
+    private fun distanceMeters(
+        lat1: Double,
+        lon1: Double,
+        lat2: Double,
+        lon2: Double
+    ): Float {
+        val result = FloatArray(1)
+
+        Location.distanceBetween(
+            lat1,
+            lon1,
+            lat2,
+            lon2,
+            result
+        )
+
+        return result[0]
+    }
+
+    private fun findNearestNode(
+        graph: WaterwayGraph,
+        point: GeoPoint,
+        maximumDistance: Float
+    ): Pair<Long, Float>? {
+        var nearestId: Long? = null
+        var nearestDistance = Float.MAX_VALUE
+
+        for ((id, node) in graph.nodes) {
+            val distance = distanceMeters(
+                point.latitude,
+                point.longitude,
+                node.lat,
+                node.lon
+            )
+
+            if (distance < nearestDistance) {
+                nearestDistance = distance
+                nearestId = id
+            }
+        }
+
+        if (nearestId == null || nearestDistance > maximumDistance) {
+            return null
+        }
+
+        return Pair(nearestId, nearestDistance)
+    }
+
+    private fun shortestPath(
+        graph: WaterwayGraph,
+        startId: Long,
+        endId: Long
+    ): List<GeoPoint>? {
+        if (!graph.nodes.containsKey(startId)) return null
+        if (!graph.nodes.containsKey(endId)) return null
+
+        val distances = mutableMapOf<Long, Double>()
+        val previous = mutableMapOf<Long, Long>()
+
+        val queue = PriorityQueue<QueueItem>(
+            compareBy { it.distance }
+        )
+
+        distances[startId] = 0.0
+        queue.add(QueueItem(startId, 0.0))
+
+        while (queue.isNotEmpty()) {
+            val current = queue.poll()
+
+            if (current.distance > (distances[current.id] ?: Double.MAX_VALUE)) {
+                continue
+            }
+
+            if (current.id == endId) break
+
+            val neighbours = graph.edges[current.id] ?: continue
+
+            for (edge in neighbours) {
+                val newDistance = current.distance + edge.distance
+                val oldDistance =
+                    distances[edge.to] ?: Double.MAX_VALUE
+
+                if (newDistance < oldDistance) {
+                    distances[edge.to] = newDistance
+                    previous[edge.to] = current.id
+
+                    queue.add(
+                        QueueItem(edge.to, newDistance)
+                    )
+                }
+            }
+        }
+
+        if (!distances.containsKey(endId)) return null
+
+        val routeIds = mutableListOf<Long>()
+        var currentId = endId
+
+        routeIds.add(currentId)
+
+        while (currentId != startId) {
+            currentId = previous[currentId] ?: return null
+            routeIds.add(currentId)
+
+            if (routeIds.size > graph.nodes.size) return null
+        }
+
+        routeIds.reverse()
+
+        return routeIds.mapNotNull { id ->
+            graph.nodes[id]?.let {
+                GeoPoint(it.lat, it.lon)
+            }
+        }
+    }
+
+    private fun calculateRoute(
+        graph: WaterwayGraph,
+        start: GeoPoint,
+        end: GeoPoint,
+        startLimit: Float,
+        endLimit: Float
+    ): RouteResult? {
+        val startNode = findNearestNode(
+            graph,
+            start,
+            startLimit
+        ) ?: return null
+
+        val endNode = findNearestNode(
+            graph,
+            end,
+            endLimit
+        ) ?: return null
+
+        val points = shortestPath(
+            graph,
+            startNode.first,
+            endNode.first
+        ) ?: return null
+
+        if (points.size < 2) return null
+
+        return RouteResult(
+            points = points,
+            startSnapMeters = startNode.second,
+            endSnapMeters = endNode.second
+        )
+    }
+
+    private fun buildMainCorridor(graph: WaterwayGraph) {
+        executor.execute {
+            val route = calculateRoute(
+                graph,
+                GeoPoint(dhaka.lat, dhaka.lon),
+                GeoPoint(kolkata.lat, kolkata.lon),
+                DESTINATION_SNAP_LIMIT_METERS,
+                DESTINATION_SNAP_LIMIT_METERS
+            )
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+
+                removeOverlays(corridorOverlays)
+                corridorOverlays.clear()
+
+                if (route == null) {
+                    waterwayInfo.text =
+                        "NO CONNECTED OSM WATERWAY ROUTE FOUND"
+
+                    map.invalidate()
+                    return@runOnUiThread
+                }
+
+                // একই নদীর centerline-এ দুই দিক দেখানো হবে।
+                // নীল: ঢাকা → কলকাতা।
+                // হলুদ ড্যাশ: কলকাতা → ঢাকা।
+                val blueLine = Polyline().apply {
+                    title = "Dhaka to Kolkata — OSM waterway reference"
+                    outlinePaint.color = Color.rgb(0, 115, 255)
+                    outlinePaint.strokeWidth = 17f
+                    setPoints(route.points)
+                }
+
+                val yellowLine = Polyline().apply {
+                    title = "Kolkata to Dhaka — reverse direction"
+                    outlinePaint.color = Color.YELLOW
+                    outlinePaint.strokeWidth = 8f
+                    outlinePaint.pathEffect =
+                        DashPathEffect(floatArrayOf(25f, 18f), 0f)
+
+                    setPoints(route.points.reversed())
+                }
+
+                corridorOverlays.add(blueLine)
+                corridorOverlays.add(yellowLine)
+
+                val dhakaMarker = Marker(map).apply {
+                    position = GeoPoint(dhaka.lat, dhaka.lon)
+                    title = "Dhaka"
+                    snippet = "Blue route starts here"
+                }
+
+                val kolkataMarker = Marker(map).apply {
+                    position = GeoPoint(kolkata.lat, kolkata.lon)
+                    title = "Kolkata"
+                    snippet = "Yellow route starts here"
+                }
+
+                corridorOverlays.add(dhakaMarker)
+                corridorOverlays.add(kolkataMarker)
+
+                map.overlays.addAll(corridorOverlays)
+
+                bringShipOverlaysToFront()
+                map.invalidate()
+
+                waterwayInfo.text =
+                    "OSM WATERWAY PATH LOADED — NOT VERIFIED LIGHTER TRAFFIC DATA"
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // DIRECTION MODE
+    // ---------------------------------------------------------
+
     private fun showSelectedRoute() {
+        val directionOn =
+            directionSpinner.selectedItemPosition == 1
+
+        if (directionOn) {
+            showLiveDirection()
+        } else {
+            showMainCorridor()
+        }
+    }
+
+    private fun showMainCorridor() {
+        removeOverlays(directionOverlays)
+        directionOverlays.clear()
+
+        if (corridorOverlays.isEmpty()) {
+            waterwayInfo.text =
+                "LOADING DHAKA — KOLKATA WATERWAY..."
+
+            ensureGraphLoaded { graph ->
+                if (graph != null) {
+                    buildMainCorridor(graph)
+                }
+            }
+
+            return
+        }
+
+        removeOverlays(corridorOverlays)
+        map.overlays.addAll(corridorOverlays)
+
+        waterwayInfo.text =
+            "BLUE: DHAKA → KOLKATA | YELLOW: KOLKATA → DHAKA"
+
+        bringShipOverlaysToFront()
+        map.invalidate()
+    }
+
+    private fun showLiveDirection() {
         val selected = destinations.getOrNull(
             destinationSpinner.selectedItemPosition
         ) ?: return
 
-        val reverse = directionSpinner.selectedItemPosition == 1
+        val current = lastLocation
 
-        val start = if (reverse) selected else dhaka
-        val end = if (reverse) dhaka else selected
-
-        waterwayInfo.text =
-            "Loading river geometry: ${start.name} → ${end.name}"
-
-        val centerLat = (start.lat + end.lat) / 2.0
-        val centerLon = (start.lon + end.lon) / 2.0
-
-        map.controller.setZoom(7.0)
-        map.controller.animateTo(GeoPoint(centerLat, centerLon))
-
-        fetchDestinationArea(start, end)
-    }
-
-    private fun fetchDestinationArea(
-        start: Destination,
-        end: Destination
-    ) {
-        if (routeRequestRunning) {
-            waterwayInfo.text = "Please wait: destination data is loading"
+        if (current == null) {
+            waterwayInfo.text =
+                "DIRECTION UNAVAILABLE — WAITING FOR LIVE GPS"
             return
         }
 
-        routeRequestRunning = true
+        removeOverlays(corridorOverlays)
+        removeOverlays(directionOverlays)
+        directionOverlays.clear()
 
-        executor.execute {
-            val newOverlays = mutableListOf<Overlay>()
-            var error: String? = null
-            var riverCount = 0
-            var placeCount = 0
+        waterwayInfo.text =
+            "CALCULATING RIVER DIRECTION: GPS → ${selected.name}"
 
-            try {
-                val south = min(start.lat, end.lat) - 0.22
-                val north = max(start.lat, end.lat) + 0.22
-                val west = min(start.lon, end.lon) - 0.22
-                val east = max(start.lon, end.lon) + 0.22
+        ensureGraphLoaded { graph ->
+            if (graph == null) {
+                waterwayInfo.text =
+                    "DIRECTION UNAVAILABLE — NO WATERWAY DATA"
+                return@ensureGraphLoaded
+            }
 
-                val query = """
-                    [out:json][timeout:35];
-                    (
-                      way["waterway"~"^(river|canal|stream)$"]($south,$west,$north,$east);
-                      nwr["name"]["place"~"^(city|town|village|hamlet|suburb|neighbourhood)$"]($south,$west,$north,$east);
-                      nwr["name"]["amenity"~"^(ferry_terminal|marketplace)$"]($south,$west,$north,$east);
-                      nwr["name"]["man_made"~"^(pier|jetty|landing_stage)$"]($south,$west,$north,$east);
-                      nwr["name"]["harbour"]($south,$west,$north,$east);
-                      nwr["name"]["bridge"]($south,$west,$north,$east);
-                    );
-                    out center geom;
-                """.trimIndent()
+            val gpsCopy = Location(current)
 
-                val parsed = parseOsmOverlays(
-                    requestOverpass(query),
-                    true
+            executor.execute {
+                val route = calculateRoute(
+                    graph,
+                    GeoPoint(
+                        gpsCopy.latitude,
+                        gpsCopy.longitude
+                    ),
+                    GeoPoint(
+                        selected.lat,
+                        selected.lon
+                    ),
+                    GPS_SNAP_LIMIT_METERS,
+                    DESTINATION_SNAP_LIMIT_METERS
                 )
-                newOverlays.addAll(parsed.first)
-                riverCount = parsed.second
-                placeCount = parsed.third
-            } catch (e: Exception) {
-                error = e.message ?: "OSM data unavailable"
-            }
 
-            runOnUiThread {
-                routeRequestRunning = false
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
 
-                map.overlays.removeAll(routeOverlays)
-                routeOverlays.clear()
-                routeOverlays.addAll(newOverlays)
+                    removeOverlays(directionOverlays)
+                    directionOverlays.clear()
 
-                val startMarker = Marker(map).apply {
-                    position = GeoPoint(start.lat, start.lon)
-                    title = start.name
-                    snippet = "Selected route start"
-                }
-                val endMarker = Marker(map).apply {
-                    position = GeoPoint(end.lat, end.lon)
-                    title = end.name
-                    snippet = "Selected route destination"
-                }
+                    if (route == null) {
+                        waterwayInfo.text =
+                            "NO CONNECTED WATERWAY NEAR GPS OR DESTINATION"
 
-                routeOverlays.add(startMarker)
-                routeOverlays.add(endMarker)
-                map.overlays.addAll(routeOverlays)
-
-                bringShipOverlaysToFront()
-                map.invalidate()
-
-                waterwayInfo.text = if (error != null) {
-                    "OSM DATA UNAVAILABLE — TRY AGAIN LATER"
-                } else {
-                    "RIVER GEOMETRY: $riverCount lines | $placeCount named places. NOT A NAVIGABLE ROUTE."
-                }
-            }
-        }
-    }
-
-    // Nearby OSM data.
-    private fun fetchWaterways(location: Location) {
-        val now = System.currentTimeMillis()
-        if (nearbyRequestRunning) return
-        if (now - lastNearbyFetchTime < NEARBY_INTERVAL) return
-
-        val previous = lastNearbyFetchLocation
-        if (previous != null &&
-            previous.distanceTo(location) < NEARBY_DISTANCE
-        ) return
-
-        lastNearbyFetchTime = now
-        lastNearbyFetchLocation = Location(location)
-        nearbyRequestRunning = true
-
-        executor.execute {
-            val overlays = mutableListOf<Overlay>()
-            var error: String? = null
-            var riverCount = 0
-            var placeCount = 0
-
-            try {
-                val south = location.latitude - 0.10
-                val north = location.latitude + 0.10
-                val west = location.longitude - 0.10
-                val east = location.longitude + 0.10
-
-                val query = """
-                    [out:json][timeout:25];
-                    (
-                      way["waterway"~"^(river|canal|stream)$"]($south,$west,$north,$east);
-                      nwr["name"]["place"]($south,$west,$north,$east);
-                      nwr["name"]["amenity"~"^(ferry_terminal|marketplace)$"]($south,$west,$north,$east);
-                      nwr["name"]["man_made"~"^(pier|jetty|landing_stage)$"]($south,$west,$north,$east);
-                      nwr["name"]["harbour"]($south,$west,$north,$east);
-                      nwr["name"]["bridge"]($south,$west,$north,$east);
-                      nwr["name"]["shop"]($south,$west,$north,$east);
-                    );
-                    out center geom;
-                """.trimIndent()
-
-                val parsed = parseOsmOverlays(
-                    requestOverpass(query),
-                    true
-                )
-                overlays.addAll(parsed.first)
-                riverCount = parsed.second
-                placeCount = parsed.third
-            } catch (e: Exception) {
-                error = e.message ?: "OSM data unavailable"
-            }
-
-            runOnUiThread {
-                nearbyRequestRunning = false
-                if (isFinishing || isDestroyed) return@runOnUiThread
-
-                map.overlays.removeAll(nearbyOverlays)
-                nearbyOverlays.clear()
-                nearbyOverlays.addAll(overlays)
-                map.overlays.addAll(nearbyOverlays)
-
-                bringShipOverlaysToFront()
-                map.invalidate()
-
-                waterwayInfo.text = if (error != null) {
-                    "NEARBY OSM: UNAVAILABLE — CHECK INTERNET"
-                } else {
-                    "NEARBY: $riverCount waterway lines | $placeCount named places/features"
-                }
-            }
-        }
-    }
-
-    private fun parseOsmOverlays(
-        json: JSONObject,
-        includeWaterwayLines: Boolean
-    ): Triple<List<Overlay>, Int, Int> {
-        val result = mutableListOf<Overlay>()
-        var riverCount = 0
-        var placeCount = 0
-
-        val elements = json.optJSONArray("elements")
-            ?: return Triple(result, 0, 0)
-
-        for (i in 0 until elements.length()) {
-            val element = elements.optJSONObject(i) ?: continue
-            val tags = element.optJSONObject("tags") ?: JSONObject()
-            val name = tags.optString("name", "").trim()
-            val waterway = tags.optString("waterway", "")
-
-            if (
-                includeWaterwayLines &&
-                waterway in listOf("river", "canal", "stream")
-            ) {
-                val geometry = element.optJSONArray("geometry")
-                if (geometry != null && geometry.length() >= 2) {
-                    val points = mutableListOf<GeoPoint>()
-
-                    for (j in 0 until geometry.length()) {
-                        val node = geometry.optJSONObject(j) ?: continue
-                        val lat = node.optDouble("lat", Double.NaN)
-                        val lon = node.optDouble("lon", Double.NaN)
-
-                        if (
-                            lat.isFinite() &&
-                            lon.isFinite() &&
-                            lat in -90.0..90.0 &&
-                            lon in -180.0..180.0
-                        ) {
-                            points.add(GeoPoint(lat, lon))
-                        }
+                        map.invalidate()
+                        return@runOnUiThread
                     }
 
-                    if (points.size >= 2) {
-                        val line = Polyline().apply {
-                            title = if (name.isNotBlank()) {
-                                "OSM Waterway: $name"
-                            } else {
-                                "OSM waterway geometry"
-                            }
-                            outlinePaint.color = Color.rgb(0, 175, 235)
-                            outlinePaint.strokeWidth = 18f
-                            setPoints(points)
-                        }
-                        result.add(line)
-                        riverCount++
+                    // লাল লাইন কেবল নদী/খালের graph-এর ওপর।
+                    // GPS থেকে নদী পর্যন্ত কোনো সোজা লাইন আঁকা হয় না।
+                    val redLine = Polyline().apply {
+                        title =
+                            "GPS to ${selected.name} — OSM waterway reference"
 
-                        if (name.isNotBlank()) {
-                            val center = getElementPoint(element)
-                            if (center != null) {
-                                result.add(
-                                    Marker(map).apply {
-                                        position = center
-                                        title = name
-                                        snippet = "Waterway: $waterway"
-                                    }
-                                )
-                                placeCount++
-                            }
-                        }
+                        outlinePaint.color = Color.RED
+                        outlinePaint.strokeWidth = 19f
+
+                        setPoints(route.points)
                     }
+
+                    directionOverlays.add(redLine)
+
+                    val destinationMarker = Marker(map).apply {
+                        position = GeoPoint(
+                            selected.lat,
+                            selected.lon
+                        )
+
+                        title = selected.name
+                        snippet = "Selected destination"
+                    }
+
+                    directionOverlays.add(destinationMarker)
+
+                    map.overlays.addAll(directionOverlays)
+
+                    val firstPoint = route.points.first()
+
+                    map.controller.animateTo(firstPoint)
+                    map.controller.setZoom(8.0)
+
+                    bringShipOverlaysToFront()
+                    map.invalidate()
+
+                    waterwayInfo.text =
+                        "RED DIRECTION: GPS → ${selected.name} | GPS river snap: ${route.startSnapMeters.toInt()} m"
                 }
-                continue
             }
-
-            if (name.isBlank()) continue
-
-            val featureType = when {
-                tags.has("place") -> tags.optString("place")
-                tags.optString("amenity") == "ferry_terminal" -> "Ferry Terminal"
-                tags.optString("amenity") == "marketplace" -> "Market"
-                tags.optString("man_made") == "pier" -> "Pier"
-                tags.optString("man_made") == "jetty" -> "Jetty"
-                tags.optString("man_made") == "landing_stage" -> "Landing Stage"
-                tags.has("harbour") -> "Harbour"
-                tags.has("bridge") -> "Bridge"
-                tags.has("shop") -> "Shop"
-                else -> "OSM place/feature"
-            }
-
-            val point = getElementPoint(element) ?: continue
-            result.add(
-                Marker(map).apply {
-                    position = point
-                    title = name
-                    snippet = featureType
-                    setAnchor(
-                        Marker.ANCHOR_CENTER,
-                        Marker.ANCHOR_BOTTOM
-                    )
-                }
-            )
-            placeCount++
-            if (result.size >= 350) break
         }
-
-        return Triple(result, riverCount, placeCount)
     }
 
-    private fun getElementPoint(element: JSONObject): GeoPoint? {
-        val lat = element.optDouble("lat", Double.NaN)
-        val lon = element.optDouble("lon", Double.NaN)
-
-        if (
-            lat.isFinite() &&
-            lon.isFinite() &&
-            lat in -90.0..90.0 &&
-            lon in -180.0..180.0
-        ) return GeoPoint(lat, lon)
-
-        val center = element.optJSONObject("center") ?: return null
-        val centerLat = center.optDouble("lat", Double.NaN)
-        val centerLon = center.optDouble("lon", Double.NaN)
-
-        if (
-            centerLat.isFinite() &&
-            centerLon.isFinite() &&
-            centerLat in -90.0..90.0 &&
-            centerLon in -180.0..180.0
-        ) return GeoPoint(centerLat, centerLon)
-
-        return null
-    }
-
-    private fun requestOverpass(query: String): JSONObject {
-        val connection =
-            URL("https://overpass-api.de/api/interpreter")
-                .openConnection() as HttpURLConnection
-
-        try {
-            connection.requestMethod = "POST"
-            connection.connectTimeout = 20000
-            connection.readTimeout = 50000
-            connection.doOutput = true
-
-            connection.setRequestProperty(
-                "User-Agent",
-                "ShipNavigator/1.0 ($packageName)"
-            )
-            connection.setRequestProperty(
-                "Content-Type",
-                "application/x-www-form-urlencoded; charset=UTF-8"
-            )
-
-            val body = "data=" + URLEncoder.encode(query, "UTF-8")
-            connection.outputStream.use {
-                it.write(body.toByteArray(Charsets.UTF_8))
-            }
-
-            val responseCode = connection.responseCode
-            val stream = if (responseCode in 200..299) {
-                connection.inputStream
-            } else {
-                connection.errorStream
-            }
-
-            val response = stream.bufferedReader().use { it.readText() }
-            if (responseCode !in 200..299) {
-                throw Exception("OSM server HTTP $responseCode")
-            }
-            return JSONObject(response)
-        } finally {
-            connection.disconnect()
+    private fun removeOverlays(
+        overlays: List<org.osmdroid.views.overlay.Overlay>
+    ) {
+        if (overlays.isNotEmpty()) {
+            map.overlays.removeAll(overlays)
         }
     }
 
@@ -1119,11 +1434,73 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             map.overlays.remove(it)
             map.overlays.add(it)
         }
+
         shipMarker?.let {
             map.overlays.remove(it)
             map.overlays.add(it)
         }
     }
+
+    // ---------------------------------------------------------
+    // OVERPASS REQUEST
+    // ---------------------------------------------------------
+
+    private fun requestOverpass(query: String): JSONObject {
+        val connection =
+            URL("https://overpass-api.de/api/interpreter")
+                .openConnection() as HttpURLConnection
+
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 30000
+            connection.readTimeout = 100000
+            connection.doOutput = true
+
+            connection.setRequestProperty(
+                "User-Agent",
+                "ShipNavigator/1.0 ($packageName)"
+            )
+
+            connection.setRequestProperty(
+                "Content-Type",
+                "application/x-www-form-urlencoded; charset=UTF-8"
+            )
+
+            val body = "data=" + URLEncoder.encode(
+                query,
+                "UTF-8"
+            )
+
+            connection.outputStream.use {
+                it.write(body.toByteArray(Charsets.UTF_8))
+            }
+
+            val responseCode = connection.responseCode
+
+            val stream = if (responseCode in 200..299) {
+                connection.inputStream
+            } else {
+                connection.errorStream
+            }
+
+            val response = stream.bufferedReader().use {
+                it.readText()
+            }
+
+            if (responseCode !in 200..299) {
+                throw Exception("OSM server HTTP $responseCode")
+            }
+
+            return JSONObject(response)
+
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    // ---------------------------------------------------------
+    // DASHBOARD
+    // ---------------------------------------------------------
 
     private fun updateDashboard(
         location: Location?,
@@ -1143,7 +1520,11 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             location.hasBearing() &&
             speedMps >= 1.5f
         ) {
-            String.format(Locale.US, "%.0f°", location.bearing)
+            String.format(
+                Locale.US,
+                "%.0f°",
+                location.bearing
+            )
         } else {
             "Unavailable"
         }
@@ -1172,8 +1553,13 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         """.trimIndent()
     }
 
+    // ---------------------------------------------------------
+    // COMPASS AND AUTOMATIC MAP ROTATION
+    // ---------------------------------------------------------
+
     private fun startCompass() {
         sensorManager.unregisterListener(this)
+
         if (!compassEnabled) return
 
         val sensor = sensorManager.getDefaultSensor(
@@ -1195,7 +1581,10 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent?) {
         if (!compassEnabled || event == null) return
-        if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR) return
+
+        if (event.sensor.type != Sensor.TYPE_ROTATION_VECTOR) {
+            return
+        }
 
         val rotation = FloatArray(9)
         val adjusted = FloatArray(9)
@@ -1208,13 +1597,28 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         val axes = when (windowManager.defaultDisplay.rotation) {
             Surface.ROTATION_90 ->
-                Pair(SensorManager.AXIS_Y, SensorManager.AXIS_MINUS_X)
+                Pair(
+                    SensorManager.AXIS_Y,
+                    SensorManager.AXIS_MINUS_X
+                )
+
             Surface.ROTATION_180 ->
-                Pair(SensorManager.AXIS_MINUS_X, SensorManager.AXIS_MINUS_Y)
+                Pair(
+                    SensorManager.AXIS_MINUS_X,
+                    SensorManager.AXIS_MINUS_Y
+                )
+
             Surface.ROTATION_270 ->
-                Pair(SensorManager.AXIS_MINUS_Y, SensorManager.AXIS_X)
+                Pair(
+                    SensorManager.AXIS_MINUS_Y,
+                    SensorManager.AXIS_X
+                )
+
             else ->
-                Pair(SensorManager.AXIS_X, SensorManager.AXIS_Y)
+                Pair(
+                    SensorManager.AXIS_X,
+                    SensorManager.AXIS_Y
+                )
         }
 
         SensorManager.remapCoordinateSystem(
@@ -1224,17 +1628,25 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             adjusted
         )
 
-        SensorManager.getOrientation(adjusted, orientation)
+        SensorManager.getOrientation(
+            adjusted,
+            orientation
+        )
 
         val heading = (
-            Math.toDegrees(orientation[0].toDouble()).toFloat() + 360f
+            Math.toDegrees(
+                orientation[0].toDouble()
+            ).toFloat() + 360f
         ) % 360f
 
         val old = filteredHeading
+
         filteredHeading = if (old == null) {
             heading
         } else {
-            val difference = ((heading - old + 540f) % 360f) - 180f
+            val difference =
+                ((heading - old + 540f) % 360f) - 180f
+
             (old + difference * 0.25f + 360f) % 360f
         }
 
@@ -1243,12 +1655,18 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         val movingWithCog =
             location != null &&
-            Build.VERSION.SDK_INT >= 26 &&
-            location.hasBearing() &&
-            location.speed >= 1.5f
+                Build.VERSION.SDK_INT >= 26 &&
+                location.hasBearing() &&
+                location.speed >= 1.5f
 
         if (!movingWithCog) {
             shipMarker?.rotation = finalHeading
+        }
+
+        // Google Maps-এর মতো ফোনের দিক অনুযায়ী ম্যাপ ঘুরবে।
+        if (autoMapRotation) {
+            map.mapOrientation =
+                (360f - finalHeading + 360f) % 360f
         }
 
         val direction = when {
@@ -1273,12 +1691,19 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         map.invalidate()
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+    override fun onAccuracyChanged(
+        sensor: Sensor?,
+        accuracy: Int
+    ) {
         if (accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE) {
             compassText = "Compass needs calibration"
             updateDashboard(lastLocation, false)
         }
     }
+
+    // ---------------------------------------------------------
+    // PERMISSIONS AND LIFECYCLE
+    // ---------------------------------------------------------
 
     override fun onRequestPermissionsResult(
         requestCode: Int,
@@ -1318,6 +1743,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+
         map.onResume()
         startCompass()
 
@@ -1331,6 +1757,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     override fun onPause() {
         super.onPause()
+
         map.onPause()
 
         try {
@@ -1346,6 +1773,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         handler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         map.onDetach()
+
         super.onDestroy()
     }
 }
