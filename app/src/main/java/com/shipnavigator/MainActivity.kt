@@ -97,12 +97,12 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                 followShip = !followShip
                 text = if (followShip) "FOLLOW: ON" else "FOLLOW: OFF"
 
-                if (followShip && lastLocation != null) {
-                    val point = GeoPoint(
-                        lastLocation!!.latitude,
-                        lastLocation!!.longitude
-                    )
-                    map.controller.animateTo(point)
+                if (followShip) {
+                    lastLocation?.let {
+                        map.controller.animateTo(
+                            GeoPoint(it.latitude, it.longitude)
+                        )
+                    }
                 }
             }
         }
@@ -112,7 +112,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             setOnClickListener {
                 compassEnabled = !compassEnabled
                 text = if (compassEnabled) "COMPASS: ON" else "COMPASS: OFF"
-                updateDashboard(lastLocation)
+                updateDashboard(lastLocation, false)
             }
         }
 
@@ -177,7 +177,6 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         info.text = "GPS: Searching for your location..."
 
-        // Remove previous GPS requests
         try {
             locationManager.removeUpdates(this)
         } catch (_: Exception) {
@@ -185,23 +184,21 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         gpsStarted = false
 
-        // Check previous known locations first
         getLastKnownPosition()
 
-        // Request updates from available providers
         val providers = listOf(
             LocationManager.GPS_PROVIDER,
             LocationManager.NETWORK_PROVIDER
         )
 
         for (provider in providers) {
-
             try {
                 if (!locationManager.isProviderEnabled(provider)) {
                     continue
                 }
 
-                if (provider == LocationManager.GPS_PROVIDER &&
+                if (
+                    provider == LocationManager.GPS_PROVIDER &&
                     !hasFinePermission()
                 ) {
                     continue
@@ -216,10 +213,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
                 gpsStarted = true
 
-            } catch (e: SecurityException) {
-                // This provider is not permitted
-            } catch (e: Exception) {
-                // Continue checking other providers
+            } catch (_: SecurityException) {
+            } catch (_: Exception) {
             }
         }
 
@@ -246,9 +241,9 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         var newestLocation: Location? = null
 
         for (provider in providers) {
-
             try {
-                if (provider == LocationManager.GPS_PROVIDER &&
+                if (
+                    provider == LocationManager.GPS_PROVIDER &&
                     !hasFinePermission()
                 ) {
                     continue
@@ -279,7 +274,6 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     override fun onLocationChanged(location: Location) {
 
-        // Ignore invalid coordinates
         if (
             !location.latitude.isFinite() ||
             !location.longitude.isFinite() ||
@@ -389,13 +383,11 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         )
 
         if (sensor != null) {
-
             sensorManager.registerListener(
                 this,
                 sensor,
                 SensorManager.SENSOR_DELAY_UI
             )
-
         } else {
             compassText = "Not supported"
         }
@@ -455,7 +447,9 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     override fun onProviderDisabled(provider: String) {
         if (
             provider == LocationManager.GPS_PROVIDER &&
-            !locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+            !locationManager.isProviderEnabled(
+                LocationManager.NETWORK_PROVIDER
+            )
         ) {
             info.text = "LOCATION DISABLED\nTurn on phone Location."
         }
@@ -473,7 +467,6 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         )
 
         if (requestCode == GPS_PERMISSION) {
-
             if (hasFinePermission() || hasCoarsePermission()) {
                 startGPS()
             } else {
