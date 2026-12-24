@@ -14,7 +14,9 @@ import android.hardware.SensorManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.provider.Settings
 import android.view.Gravity
 import android.view.Surface
@@ -32,6 +34,8 @@ import org.osmdroid.views.overlay.Polyline
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 class MainActivity : Activity(), LocationListener, SensorEventListener {
@@ -57,6 +61,9 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     private var waterwayRequestRunning = false
     private var lastWaterwayFetchTime = 0L
     private var lastWaterwayFetchLocation: Location? = null
+
+    private var locationRequestRunning = false
+    private var locationRequestSignal: CancellationSignal? = null
 
     companion object {
         private const val GPS_PERMISSION = 100
@@ -115,8 +122,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            translationX = 35f
-            setPadding(3, 5, 3, 5)
+            setPadding(45, 5, 3, 5)
             setBackgroundColor(Color.rgb(7, 27, 44))
         }
 
@@ -229,14 +235,13 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             return
         }
 
-        startGPS()
+        startGPS(true)
     }
 
-    private fun startGPS() {
+    private fun startGPS(requestFresh: Boolean = false) {
 
         if (!hasFinePermission() && !hasCoarsePermission()) {
             info.text = "LOCATION PERMISSION REQUIRED"
-            requestGPSPermission()
             return
         }
 
@@ -277,6 +282,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                 providers.add(LocationManager.NETWORK_PROVIDER)
             }
 
+            // Show a recent last-known position while waiting.
             var newestLocation: Location? = null
 
             for (provider in providers) {
@@ -289,8 +295,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
                 if (old != null) {
 
-                    val age =
-                        System.currentTimeMillis() - old.time
+                    val age = System.currentTimeMillis() - old.time
 
                     if (
                         age in 0..120000 &&
@@ -307,16 +312,15 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                 }
             }
 
-            if (newestLocation != null) {
+            if (newestLocation != null && lastLocation == null) {
                 val current = newestLocation!!
                 lastLocation = current
                 updateShipPosition(current)
                 updateDashboard(current, true)
-                fetchWaterways(current)
             }
 
+            // Register continuous location updates.
             for (provider in providers) {
-
                 try {
                     locationManager.requestLocationUpdates(
                         provider,
@@ -325,10 +329,13 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                         this
                     )
                 } catch (_: SecurityException) {
+                    info.text = "LOCATION PERMISSION ERROR"
                 }
             }
 
-            if (newestLocation == null) {
+            if (requestFresh) {
+                requestFreshLocation(providers)
+            } else if (newestLocation == null) {
                 info.text =
                     "GPS: WAITING FOR NEW FIX\nKeep phone near open sky."
             }
@@ -338,6 +345,82 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         } catch (e: Exception) {
             info.text = "LOCATION ERROR: ${e.message}"
         }
+    }
+
+    // Ask Android for a fresh location when MY LOCATION is pressed.
+    private fun requestFreshLocation(providers: List<String>) {
+
+        if (!hasFinePermission() && !hasCoarsePermission()) return
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+
+            val provider =
+                if (providers.contains(LocationManager.GPS_PROVIDER)) {
+                    LocationManager.GPS_PROVIDER
+                } else {
+                    LocationManager.NETWORK_PROVIDER
+                }
+
+            try {
+                locationRequestSignal?.cancel()
+                locationRequestSignal = CancellationSignal()
+                locationRequestRunning = true
+
+                info.text = "MY LOCATION: REQUESTING FRESH GPS FIX..."
+
+                locationManager.getCurrentLocation(
+                    provider,
+                    locationRequestSignal,
+                    mainExecutor
+                ) { location ->
+
+                    locationRequestRunning = false
+
+                    if (isFinishing || isDestroyed) return@getCurrentLocation
+
+                    if (location == null) {
+                        info.text =
+                            "GPS FIX NOT RECEIVED\nWaiting for continuous GPS..."
+                        return@getCurrentLocation
+                    }
+
+                    acceptFreshLocation(location)
+                }
+
+            } catch (_: SecurityException) {
+                locationRequestRunning = false
+                info.text = "LOCATION PERMISSION ERROR"
+            } catch (e: Exception) {
+                locationRequestRunning = false
+                info.text = "LOCATION ERROR: ${e.message}"
+            }
+
+        } else {
+            info.text =
+                "GPS: REQUESTING LOCATION...\nWaiting for a fresh GPS update."
+        }
+    }
+
+    private fun acceptFreshLocation(location: Location) {
+
+        if (!location.hasAccuracy() || location.accuracy > MAX_ACCURACY) {
+            info.text =
+                "GPS SIGNAL WEAK\nAccuracy: ${location.accuracy} m"
+            return
+        }
+
+        lastLocation = location
+
+        updateShipPosition(location)
+        updateDashboard(location, false)
+        fetchWaterways(location)
+
+        // Always move the map to the fresh position on button press.
+        map.controller.animateTo(
+            GeoPoint(location.latitude, location.longitude)
+        )
+        map.controller.setZoom(16.0)
+        map.invalidate()
     }
 
     override fun onLocationChanged(location: Location) {
@@ -424,11 +507,11 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
                 shipTrack = Polyline().apply {
                     title = "Actual GPS Ship Track"
-                    outlinePaint.color = Color.BLUE
-                    outlinePaint.strokeWidth = 10f
+                    outlinePaint.color = Color.rgb(255, 190, 0)
+                    outlinePaint.strokeWidth = 18f
                 }
 
-                map.overlays.add(0, shipTrack)
+                map.overlays.add(shipTrack)
             }
 
             shipTrack?.setPoints(trackPoints)
@@ -487,8 +570,6 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         }
 
         waterwayRequestRunning = true
-        lastWaterwayFetchTime = now
-        lastWaterwayFetchLocation = Location(location)
 
         waterwayInfo.text =
             "Waterways: Loading OpenStreetMap data..."
@@ -603,10 +684,10 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                                     ?: "Waterway"
 
                             val line = Polyline().apply {
-                                title = "OSM: $name"
+                                title = "OSM River Reference: $name"
                                 outlinePaint.color =
                                     Color.rgb(0, 170, 220)
-                                outlinePaint.strokeWidth = 4f
+                                outlinePaint.strokeWidth = 12f
                                 setPoints(points)
                             }
 
@@ -614,6 +695,9 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                         }
                     }
                 }
+
+                lastWaterwayFetchTime = System.currentTimeMillis()
+                lastWaterwayFetchLocation = Location(location)
 
             } catch (e: Exception) {
                 error = e.message ?: "Data unavailable"
@@ -632,7 +716,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
                 waterwayOverlays.addAll(lines)
 
-                for (line in lines.asReversed()) {
+                // River reference below GPS track.
+                for (line in lines) {
                     map.overlays.add(0, line)
                 }
 
@@ -646,7 +731,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                         "Waterways: No mapped river found"
 
                     else ->
-                        "Waterways: ${lines.size} mapped lines loaded"
+                        "OSM River Reference: ${lines.size} lines | PORT: LEFT | STBD: RIGHT"
                 }
             }
 
@@ -699,6 +784,11 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             else -> "GPS: ACTIVE / MODERATE"
         }
 
+        val gpsTime = SimpleDateFormat(
+            "dd-MM-yyyy HH:mm:ss",
+            Locale.US
+        ).format(Date(location.time))
+
         info.text = """
             $status
             Latitude: ${String.format(Locale.US, "%.6f", location.latitude)}
@@ -708,7 +798,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             Speed: ${String.format(Locale.US, "%.2f", speedKmh)} KM/H
             GPS COG: $cog
             Phone Compass: ${if (compassEnabled) compassText else "OFF"}
-            GPS Time: ${location.time}
+            GPS Time: $gpsTime
+            PORT: LEFT | STARBOARD: RIGHT
         """.trimIndent()
     }
 
@@ -869,7 +960,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         if (requestCode == GPS_PERMISSION) {
             if (hasFinePermission() || hasCoarsePermission()) {
-                startGPS()
+                startGPS(true)
             } else {
                 info.text = "LOCATION PERMISSION DENIED"
             }
@@ -894,6 +985,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
         try {
             locationManager.removeUpdates(this)
+            locationRequestSignal?.cancel()
+            locationRequestRunning = false
         } catch (_: Exception) {}
 
         sensorManager.unregisterListener(this)
