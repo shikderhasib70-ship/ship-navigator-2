@@ -6,12 +6,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.DashPathEffect
+import android.graphics.*
 import android.graphics.drawable.BitmapDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -70,14 +65,14 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     private var shipMarker: Marker? = null
     private var shipTrack: Polyline? = null
+    private var routePointer: Marker? = null
     private var lastLocation: Location? = null
 
     private val trackPoints = mutableListOf<GeoPoint>()
     private val corridorOverlays = mutableListOf<Overlay>()
     private val directionOverlays = mutableListOf<Overlay>()
-
     private val routeDotMarkers = mutableListOf<Marker>()
-    private var routePointer: Marker? = null
+    private val routeDotIndices = mutableListOf<Int>()
 
     private var activeRoutePoints: List<GeoPoint> = emptyList()
     private var activeRouteNames: List<String> = emptyList()
@@ -89,14 +84,14 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     private var gpsStarted = false
     private var graphLoading = false
 
-    private val graphCallbacks =
-        mutableListOf<(WaterwayGraph?) -> Unit>()
-
     private var compassText = "WAITING"
     private var filteredHeading: Float? = null
     private var lastAppliedHeading: Float? = null
     private var lastTouchAngle: Float? = null
     private var stableCompassSamples = 0
+
+    private val graphCallbacks =
+        mutableListOf<(WaterwayGraph?) -> Unit>()
 
     @Volatile
     private var waterwayGraph: WaterwayGraph? = null
@@ -338,11 +333,15 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
                         if (previous != null) {
                             var difference = angle - previous
+
                             if (difference > 180f) difference -= 360f
                             if (difference < -180f) difference += 360f
 
                             map.mapOrientation =
                                 (map.mapOrientation + difference + 360f) % 360f
+
+                            // ম্যাপ ঘোরার সঙ্গে পয়েন্টারের স্ক্রিন-দিকও আপডেট।
+                            updateRoutePointer()
                         }
 
                         lastTouchAngle = angle
@@ -434,6 +433,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             autoMapRotation = false
             compassButton.text = "AUTO ROTATE: OFF"
             lastAppliedHeading = null
+            updateRoutePointer()
         }
 
         row2.addView(mapTypeButton, equalParams())
@@ -726,7 +726,6 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
 
     private fun createShipIcon(): BitmapDrawable {
         val size = 56
-
         val bitmap = Bitmap.createBitmap(
             size,
             size,
@@ -928,6 +927,9 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                     (360f - finalHeading + 360f) % 360f
 
                 lastAppliedHeading = finalHeading
+
+                // Compass-এ ম্যাপ ঘুরলেও pointer-ও আপডেট হবে।
+                updateRoutePointer()
                 map.invalidate()
             }
         }
@@ -1330,19 +1332,27 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                     activeRoutePoints = route.points
                     activeRouteNames = route.names
 
+                    // প্রথমে মোটা নীল বেস লাইন।
                     val blue = Polyline().apply {
                         title = "Dhaka → Kolkata"
-                        outlinePaint.color = Color.rgb(0, 110, 255)
-                        outlinePaint.strokeWidth = 17f
+                        outlinePaint.color = Color.rgb(0, 80, 255)
+                        outlinePaint.strokeWidth = 21f
+                        outlinePaint.style = Paint.Style.STROKE
+                        outlinePaint.strokeCap = Paint.Cap.ROUND
+                        outlinePaint.strokeJoin = Paint.Join.ROUND
                         setPoints(route.points)
                     }
 
+                    // তার ওপর হলুদ ড্যাশ। ফাঁকে নীল লাইন দেখা যাবে।
                     val yellow = Polyline().apply {
                         title = "Kolkata → Dhaka"
                         outlinePaint.color = Color.YELLOW
                         outlinePaint.strokeWidth = 11f
+                        outlinePaint.style = Paint.Style.STROKE
+                        outlinePaint.strokeCap = Paint.Cap.ROUND
+                        outlinePaint.strokeJoin = Paint.Join.ROUND
                         outlinePaint.pathEffect =
-                            DashPathEffect(floatArrayOf(24f, 16f), 0f)
+                            DashPathEffect(floatArrayOf(26f, 17f), 0f)
                         setPoints(route.points.reversed())
                     }
 
@@ -1371,7 +1381,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                     map.invalidate()
 
                     waterwayInfo.text =
-                        "BLUE: DHAKA → KOLKATA | YELLOW DASH: KOLKATA → DHAKA"
+                        "BLUE: DHAKA → KOLKATA | YELLOW: KOLKATA → DHAKA"
                 }
             }
         }
@@ -1434,6 +1444,9 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                         title = "GPS to ${selected.name} — OSM reference"
                         outlinePaint.color = Color.RED
                         outlinePaint.strokeWidth = 17f
+                        outlinePaint.style = Paint.Style.STROKE
+                        outlinePaint.strokeCap = Paint.Cap.ROUND
+                        outlinePaint.strokeJoin = Paint.Join.ROUND
                         setPoints(route.points)
                     }
 
@@ -1463,7 +1476,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         }
     }
 
-    // ---------------- GREEN ROUTE DOTS ----------------
+    // ---------------- GREEN DOTS ----------------
 
     private fun createGreenDot(size: Int): BitmapDrawable {
         val bitmap = Bitmap.createBitmap(
@@ -1500,6 +1513,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
         }
 
         routeDotMarkers.clear()
+        routeDotIndices.clear()
     }
 
     private fun addRouteDots(
@@ -1543,7 +1557,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                 snippet = if (name.isNotBlank()) {
                     "Name from OpenStreetMap"
                 } else {
-                    "No mapped name available at this point"
+                    "No mapped name available"
                 }
 
                 icon = createGreenDot(30)
@@ -1560,6 +1574,7 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             }
 
             routeDotMarkers.add(marker)
+            routeDotIndices.add(i)
             map.overlays.add(marker)
         }
 
@@ -1569,29 +1584,43 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
     private fun updateNextRouteDot() {
         val current = lastLocation ?: return
         if (routeDotMarkers.isEmpty()) return
+        if (activeRoutePoints.size < 2) return
 
-        var nearestIndex = -1
+        var nearestSegment = 0
         var nearestDistance = Float.MAX_VALUE
 
-        for (i in routeDotMarkers.indices) {
-            val marker = routeDotMarkers[i]
+        for (i in 0 until activeRoutePoints.size - 1) {
+            val point = activeRoutePoints[i]
 
             val distance = distanceMeters(
                 current.latitude,
                 current.longitude,
-                marker.position.latitude,
-                marker.position.longitude
+                point.latitude,
+                point.longitude
             )
 
             if (distance < nearestDistance) {
                 nearestDistance = distance
-                nearestIndex = i
+                nearestSegment = i
             }
+        }
+
+        var nextDot = -1
+
+        for (i in routeDotIndices.indices) {
+            if (routeDotIndices[i] >= nearestSegment) {
+                nextDot = i
+                break
+            }
+        }
+
+        if (nextDot == -1) {
+            nextDot = routeDotMarkers.size - 1
         }
 
         routeDotMarkers.forEachIndexed { index, marker ->
             marker.icon = createGreenDot(
-                if (index == nearestIndex) 48 else 30
+                if (index == nextDot) 48 else 30
             )
         }
 
@@ -1682,7 +1711,8 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
             longitude = end.longitude
         }
 
-        val bearing = startLocation.bearingTo(endLocation)
+        val geographicBearing =
+            startLocation.bearingTo(endLocation)
 
         val marker = routePointer ?: Marker(map).also {
             it.icon = createRoutePointer()
@@ -1690,18 +1720,22 @@ class MainActivity : Activity(), LocationListener, SensorEventListener {
                 Marker.ANCHOR_CENTER,
                 Marker.ANCHOR_CENTER
             )
-            it.title = "Route direction"
+            it.title = "Waterway route direction"
             routePointer = it
             map.overlays.add(it)
         }
 
         marker.position = start
-        marker.rotation = bearing
+
+        // ম্যাপ যত ডিগ্রি ঘুরেছে, পয়েন্টারের স্ক্রিন-দিকেও
+        // সেই rotation সমন্বয় করা হচ্ছে।
+        marker.rotation =
+            (geographicBearing - map.mapOrientation + 360f) % 360f
 
         map.invalidate()
     }
 
-    // ---------------- OVERLAY HELPERS ----------------
+    // ---------------- OVERLAYS ----------------
 
     private fun removeOverlays(overlays: List<Overlay>) {
         map.overlays.removeAll(overlays)
